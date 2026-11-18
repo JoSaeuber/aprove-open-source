@@ -15,6 +15,8 @@ import aprove.strategies.ExecutableStrategies.*;
 import aprove.verification.complexity.Implications.*;
 import aprove.verification.complexity.LowerBounds.BasicStructures.*;
 import aprove.verification.complexity.LowerBounds.BasicStructures.Rule;
+import aprove.verification.complexity.LowerBounds.Util.DecreasingLoop;
+import aprove.verification.complexity.LowerBounds.Util.DecreasingLoopUtil;
 import aprove.verification.complexity.LowerBounds.Util.Renaming.*;
 import aprove.verification.complexity.TruthValue.*;
 import aprove.verification.dpframework.*;
@@ -80,15 +82,7 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
                 if (lhs.isLinear()) {
                     linearToAnalyze = toAnalyze;
                 } else {
-                    Map<TRSVariable, Integer> varCount = lhs.getVariableCount();
-                    Map<TRSVariable, TRSTerm> replacementMap = new LinkedHashMap<>();
-                    for (Entry<TRSVariable, Integer> e: varCount.entrySet()) {
-                        if (e.getValue() > 1) {
-                            TRSVariable x = e.getKey();
-                            replacementMap.put(x, TRSTerm.createFunctionApplication(renamingCentral.freshSymbol(x.getName(), 0)));
-                        }
-                    }
-                    Substitution sigma = TRSSubstitution.create(ImmutableCreator.create(replacementMap));
+                    Substitution sigma = DecreasingLoopUtil.linearizingSubstitution(lhs, renamingCentral);
                     lhs = lhs.applySubstitution(sigma);
                     TRSTerm rhs = toAnalyze.getRight().applySubstitution(sigma);
                     linearToAnalyze = new Rule(lhs, rhs);
@@ -112,14 +106,7 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
         }
 
         boolean isBasic(TRSFunctionApplication t) {
-            for (TRSTerm argument : t.getArguments()) {
-                Set<FunctionSymbol> defSymbolsInArgument = new LinkedHashSet<>(argument.getFunctionSymbols());
-                defSymbolsInArgument.retainAll(cpxTrs.getDefinedSymbols());
-                if (!defSymbolsInArgument.isEmpty()) {
-                    return false;
-                }
-            }
-            return true;
+            return DecreasingLoopUtil.isBasic(t, cpxTrs.getDefinedSymbols());
         }
 
         private Optional<Result> getResult(Set<Rule> analyzed) {
@@ -146,15 +133,11 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
 
             TRSFunctionApplication lhs;
             TRSFunctionApplication rhs;
-            Map<TRSVariable, Position> lhsVarPositions = new LinkedHashMap<>();
             Set<DecreasingLoop> decreasingLoops = new LinkedHashSet<>();
 
             RuleWorker(TRSFunctionApplication lhs, TRSFunctionApplication rhs) {
                 this.lhs = lhs;
                 this.rhs = rhs;
-                for (Entry<TRSVariable, List<Position>> e: lhs.getVariablePositions().entrySet()) {
-                    lhsVarPositions.put(e.getKey(), e.getValue().get(0));
-                }
             }
 
             void analyze() throws ExponentialLowerBoundException, InfiniteLowerBoundException {
@@ -165,7 +148,7 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
                             Set<DecreasingLoop> loops = new LinkedHashSet<>();
                             loops.add(p.x);
                             loops.add(p.y);
-                            if (this.areCompatible(loops)) {
+                            if (DecreasingLoopUtil.areCompatible(loops)) {
                                 this.computeExponentialResult(loops);
                                 return;
                             }
@@ -177,10 +160,13 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
 
             void searchRecursiveCalls() throws InfiniteLowerBoundException {
                 for (Pair<Position, TRSTerm> p : this.rhs.getPositionsWithSubTerms()) {
-                    Position pi = p.x;
-                    TRSTerm subterm = p.y;
-                    if (!subterm.isVariable()) {
-                        new SubtermWorker((TRSFunctionApplication) subterm, pi).analyze();
+                    aborter.checkAbortion();
+                    Optional<DecreasingLoop> loop = DecreasingLoopUtil.findDecreasingLoop(this.lhs, this.rhs, p.x);
+                    if (loop.isPresent()) {
+                        if (loop.get().isNonDecreasing()) {
+                            throw new InfiniteLowerBoundException(new InfiniteLowerBoundProof(loop.get()));
+                        }
+                        this.decreasingLoops.add(loop.get());
                     }
                 }
             }
@@ -207,155 +193,9 @@ public class CpxTrsDecreasingLoopProcessor extends ProcessorSkeleton {
                 return new Rule(this.lhs, this.rhs);
             }
 
-            boolean areCompatible(Set<DecreasingLoop> decreasingLoops) {
-                Set<TRSSubstitution> thetas = decreasingLoops.stream().map(loop -> loop.theta()).collect(Collectors.toSet());
-                assert !thetas.contains(null);
-                if (!this.commutes(thetas)) {
-                    return false;
-                }
-                Set<Position> positions = decreasingLoops.stream().map(loop -> loop.pi).collect(Collectors.toSet());
-                if (!this.areIndependent(positions)) {
-                    return false;
-                }
-                Set<TRSVariable> varsInDomain = thetas.stream().flatMap(theta -> theta.getDomain().stream()).collect(Collectors.toSet());
-                Set<TRSVariable> varsInCodomain = thetas.stream().flatMap(theta -> theta.getVariablesInCodomain().stream()).collect(Collectors.toSet());
-                Set<TRSSubstitution> sigmas = decreasingLoops.stream().map(loop -> loop.sigma()).collect(Collectors.toSet());
-                assert !sigmas.contains(null);
-                for (TRSSubstitution sigma: sigmas) {
-                    if (!Collection_Util.areDisjoint(sigma.getDomain(), varsInCodomain)) {
-                        return false;
-                    }
-                    for (TRSTerm t: sigma.getCodomain()) {
-                        Set<TRSVariable> intersection = Collection_Util.intersection(t.getVariables(), varsInDomain);
-                        if (intersection.size() > 1) {
-                            return false;
-                        }
-                    }
-                }
-                return true;
-            }
-
-
-            boolean commutes(Set<TRSSubstitution> substitutions) {
-                for (Pair<TRSSubstitution, TRSSubstitution> p: Collection_Util.getPairs(substitutions)) {
-                    if (!Utils.commutative(p.x, p.y)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-
-            boolean areIndependent(Set<Position> positions) {
-                for (Pair<Position, Position> p: Collection_Util.getPairs(positions)) {
-                    if (!p.x.isIndependent(p.y)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-
-            class SubtermWorker {
-
-                TRSFunctionApplication subterm;
-                Position pi;
-                Map<TRSVariable, Position> toAbstract = new LinkedHashMap<>();
-                TRSTerm abstractedLhs;
-                Map<TRSVariable, List<Position>> varPositions;
-
-                SubtermWorker(TRSFunctionApplication subterm, Position pi) {
-                    this.subterm = subterm;
-                    this.pi = pi;
-                    this.abstractedLhs = lhs;
-                    this.varPositions = subterm.getVariablePositions();
-                }
-
-                void analyze() throws InfiniteLowerBoundException {
-                    aborter.checkAbortion();
-                    this.abstractLhs();
-                    TRSSubstitution sigma = this.abstractedLhs.getMatcher(this.subterm);
-                    if (sigma != null) {
-                        if (this.abstractedLhs.equals(lhs)) {
-                            throw new InfiniteLowerBoundException(new InfiniteLowerBoundProof(new DecreasingLoop(lhs, this.abstractedLhs, rhs, this.pi)));
-                        }
-                        this.noteDecreasingLoop();
-                    }
-                }
-
-                void abstractLhs() {
-                    for (TRSVariable x : subterm.getVariables()) {
-                        this.tryToAbstractVariable(x, lhsVarPositions.get(x));
-                    }
-                }
-
-                void tryToAbstractVariable(TRSVariable x, Position lhsPositionOfX) {
-                    for (Position rhsPositionOfX : this.varPositions.get(x)) {
-                        if (this.tryToAbstractOccurrenceOfVariable(x, lhsPositionOfX, rhsPositionOfX)) {
-                            return;
-                        }
-                    }
-                }
-
-                boolean tryToAbstractOccurrenceOfVariable(TRSVariable x, Position lhsPositionOfX, Position rhsPositionOfX) {
-                    boolean abstractedVariable = false;
-                    Set<Position> allPositions = new LinkedHashSet<>(this.toAbstract.values());
-                    allPositions.add(rhsPositionOfX);
-                    if (!rhsPositionOfX.equals(lhsPositionOfX) && rhsPositionOfX.isPrefixOf(lhsPositionOfX)
-                            && areIndependent(allPositions)) {
-                        this.toAbstract.put(x, rhsPositionOfX);
-                        this.abstractedLhs = this.abstractedLhs.replaceAt(rhsPositionOfX, x);
-                        abstractedVariable = true;
-                    }
-                    return abstractedVariable;
-                }
-
-                void noteDecreasingLoop() {
-                    decreasingLoops.add(new DecreasingLoop(lhs, this.abstractedLhs, rhs, this.pi));
-                }
-
-            }
         }
     }
 
-
-    static private class DecreasingLoop implements Exportable {
-        TRSFunctionApplication lhs;
-        TRSTerm abstractedLhs;
-        TRSFunctionApplication rhs;
-        Position pi;
-
-        public DecreasingLoop(TRSFunctionApplication lhs, TRSTerm abstractedLhs, TRSFunctionApplication rhs, Position pi) {
-            super();
-            this.lhs = lhs;
-            this.abstractedLhs = abstractedLhs;
-            this.rhs = rhs;
-            this.pi = pi;
-        }
-
-        TRSSubstitution sigma() {
-            return this.abstractedLhs.getMatcher(this.rhs.getSubterm(this.pi));
-        }
-
-        TRSSubstitution theta() {
-            return this.abstractedLhs.getMatcher(this.lhs);
-        }
-
-        @Override
-        public String export(Export_Util eu) {
-            String res = eu.escape("The rewrite sequence") + eu.newline();
-            res += eu.export(this.lhs) + eu.appSpace()
-                   + eu.rightarrow()
-                   + eu.sup(eu.escape("+"))
-                   + eu.appSpace()
-                   + this.rhs.export(eu)
-                   + eu.newline();
-            res += eu.escape("gives rise to a decreasing loop by considering the right hand sides subterm at position ")
-                   + this.pi.export(eu) + eu.escape(".") + eu.newline();
-            res += eu.escape("The pumping substitution is ") + this.theta().export(eu) + eu.escape(".") + eu.newline();
-            res += eu.escape("The result substitution is ") + this.sigma().export(eu) + eu.escape(".") + eu.newline();
-            return res;
-        }
-
-    }
 
     static class InfiniteLowerBoundProof extends DefaultProof {
 
