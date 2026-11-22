@@ -1,0 +1,5 @@
+(format PTRS)
+(fun g 1)
+(fun bot 0)
+(fun c 2)
+(prule (g x) (((c (g x) (g x)) :prob 1) (bot :prob 1)))
