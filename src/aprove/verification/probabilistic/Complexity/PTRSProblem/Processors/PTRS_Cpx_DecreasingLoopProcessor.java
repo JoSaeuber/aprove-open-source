@@ -22,11 +22,7 @@ import aprove.verification.dpframework.*;
 import aprove.verification.oldframework.Utility.*;
 import org.apache.commons.math3.fraction.BigFraction;
 
-import java.util.Collections;
-import java.util.LinkedHashSet;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
+import java.util.*;
 import java.util.logging.*;
 
 /**
@@ -77,11 +73,10 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     }
 
     private Optional<Result> processObligation(final PTRS_Cpx_DecreasingLoopProblem problem, final Abortion aborter) {
-        // TODO: search the rules in problem.getTodo() for decreasing loops
         final RenamingCentral renamingCentral = RenamingCentral.create(problem.getUsedNames());
         PTRSDecreasingLoopProof best = null;
 
-        for (ProbabilisticRule toAnalyze : problem.getPtrs().getProbabilisticRules()) {
+        for (ProbabilisticRule toAnalyze : problem.getTodo()) {
             ProbabilisticRule linearToAnalyze = PTRS_Cpx_DecreasingLoopProcessor.linearize(toAnalyze, renamingCentral);
             aborter.checkAbortion();
             Optional<PTRSDecreasingLoopProof> res = analyze(linearToAnalyze, aborter);
@@ -108,10 +103,59 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             }
             return PTRS_Cpx_DecreasingLoopProcessor.analyzeDeterministic(rule, lhs, (TRSFunctionApplication) rhs, aborter);
         }
-        final HashMultiSet<Pair<TRSTerm, BigFraction>> rhs = rule.getRight().getProbabilityMapping();
 
-        // TODO: probabilistic case
-        return Optional.empty();
+        // Probabilistic case: the loops are seen as a branching process. expDecLoops is the expected
+        // number of loop copies a single step creates, expNonDecLoops the same for non-decreasing loops only.
+        final List<Set<DecreasingLoop>> loopsPerBranch = new ArrayList<>();
+        final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
+        BigFraction expDecLoops = BigFraction.ZERO;
+        BigFraction expNonDecLoops = BigFraction.ZERO;
+        for(final Map.Entry<Pair<TRSTerm, BigFraction>, Integer> e: rule.getRight().getProbabilityMapping().entrySet()) {
+            final TRSTerm branch = e.getKey().getKey();
+            if(branch.isVariable()) {
+                continue;
+            }
+            final Set<DecreasingLoop> loops = findDecreasingLoops(lhs, (TRSFunctionApplication) branch, aborter);
+            if (!loops.isEmpty()) {
+                // TODO: only include compatible loops -> one version greedy per step, one version over all branches
+                // probability of the branch times its multiplicity in the multi-distribution
+                final BigFraction weight = e.getKey().getValue().multiply(e.getValue());
+                loopsPerBranch.add(loops);
+                expDecLoops = expDecLoops.add(weight.multiply(loops.size()));
+
+                final Set<DecreasingLoop> branchNonDecLoops = PTRS_Cpx_DecreasingLoopProcessor.independentNonDecreasingLoops(loops);
+                nonDecLoops.addAll(branchNonDecLoops);
+                expNonDecLoops = expNonDecLoops.add(weight.multiply(branchNonDecLoops.size()));
+            }
+        }
+
+        if (loopsPerBranch.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Non-decreasing loops reproduce an instance of lhs, so the copies never shrink. If they alone
+        // create at least one copy in expectation, the expected runtime is infinite.
+        if (expNonDecLoops.compareTo(BigFraction.ONE) >= 0) {
+            return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, nonDecLoops));
+        }
+
+        final int cmp = expDecLoops.compareTo(BigFraction.ONE);
+        if(cmp < 0){
+            return Optional.empty();
+        }
+        for (final Set<DecreasingLoop> loops : loopsPerBranch) {
+            if (!DecreasingLoopUtil.areCompatible(loops)) {
+                return Optional.empty();
+            }
+        }
+        final Set<DecreasingLoop> allLoops = new LinkedHashSet<>();
+        loopsPerBranch.forEach(allLoops::addAll);
+        if (!DecreasingLoopUtil.haveCompatibleSubstitutions(allLoops)) {
+            return Optional.empty();
+        }
+        final ComplexityValue bound = cmp == 0 ? ComplexityValue.linear() : ComplexityValue.exponential();
+        return Optional.of(new PTRSDecreasingLoopProof(bound, rule, allLoops));
+
     }
 
     /**
@@ -126,18 +170,58 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
                                                                           final TRSFunctionApplication lhs,
                                                                           final TRSFunctionApplication rhs,
                                                                           final Abortion aborter) {
-        final Set<DecreasingLoop> loops = new LinkedHashSet<>();
-        for (Pair<Position, TRSTerm> p : rhs.getPositionsWithSubTerms()) {
-            aborter.checkAbortion();
-            Optional<DecreasingLoop> loop = DecreasingLoopUtil.findDecreasingLoop(lhs, rhs, p.x);
-            if (loop.isPresent()) {
-                if (loop.get().isNonDecreasing()) {
-                    return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, Collections.singleton(loop.get())));
-                }
-                loops.add(loop.get());
+        final Set<DecreasingLoop> loops = PTRS_Cpx_DecreasingLoopProcessor.findDecreasingLoops(lhs, rhs, aborter);
+        for (final DecreasingLoop loop : loops) {
+            if (loop.isNonDecreasing()) {
+                return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, Collections.singleton(loop)));
             }
         }
         return PTRS_Cpx_DecreasingLoopProcessor.proofFromDecreasingLoops(rule, loops);
+    }
+
+    /**
+     * Selects the non-decreasing loops of one branch that may be counted as separate copies.
+     * Only the positions have to be independent: a non-decreasing loop reproduces an instance of the
+     * lhs, and every instance of the lhs can again be rewritten with the same rewrite sequence, so no
+     * compatibility of the substitutions is needed.
+     *
+     * @param loops all loops found in one branch
+     * @return all non-decreasing loops if their positions are independent, otherwise only the first one
+     */
+    private static Set<DecreasingLoop> independentNonDecreasingLoops(final Set<DecreasingLoop> loops) {
+        final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
+        for (final DecreasingLoop loop : loops) {
+            if (loop.isNonDecreasing()) {
+                nonDecLoops.add(loop);
+            }
+        }
+        final Set<Position> positions = new LinkedHashSet<>();
+        nonDecLoops.forEach(loop -> positions.add(loop.getPi()));
+        if (nonDecLoops.size() <= 1 || DecreasingLoopUtil.areIndependent(positions)) {
+            return nonDecLoops;
+        }
+        // overlapping copies must not be counted twice, a single loop is always safe
+        return Collections.singleton(nonDecLoops.iterator().next());
+    }
+
+    /**
+     * Searches all positions of rhs for decreasing loops of the rewrite sequence lhs ->+ rhs,
+     * as in searchRecursiveCalls of CpxTrsDecreasingLoopProcessor.
+     *
+     * @param lhs the linear lhs of the rewrite sequence
+     * @param rhs one term of the rhs, i.e., the whole rhs in the deterministic case or one branch otherwise
+     * @param aborter checked once per position
+     * @return all decreasing loops found, including non-decreasing ones, in the order of their positions
+     */
+    private static Set<DecreasingLoop> findDecreasingLoops(final TRSFunctionApplication lhs,
+                                                           final TRSFunctionApplication rhs,
+                                                           final Abortion aborter) {
+        final Set<DecreasingLoop> loops = new LinkedHashSet<>();
+        for (final Pair<Position, TRSTerm> p : rhs.getPositionsWithSubTerms()) {
+            aborter.checkAbortion();
+            DecreasingLoopUtil.findDecreasingLoop(lhs, rhs, p.x).ifPresent(loops::add);
+        }
+        return loops;
     }
 
     /**
@@ -163,6 +247,8 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
         }
         return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.linear(), rule, Collections.singleton(loops.iterator().next())));
     }
+
+
 
     // ================================================================================
     // Utils

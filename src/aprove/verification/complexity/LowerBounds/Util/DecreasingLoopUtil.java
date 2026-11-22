@@ -118,13 +118,22 @@ public final class DecreasingLoopUtil {
      *         interfere with the pumping substitutions
      */
     public static boolean areCompatible(final Collection<DecreasingLoop> decreasingLoops) {
+        final Set<Position> positions = decreasingLoops.stream().map(DecreasingLoop::getPi).collect(Collectors.toSet());
+        return areIndependent(positions) && haveCompatibleSubstitutions(decreasingLoops);
+    }
+
+    /**
+     * The part of {@link #areCompatible(Collection)} that does not depend on the positions of the loops.
+     * This allows checking loops that do not lie in the same term, e.g., loops in different branches
+     * of a probabilistic rule, whose positions need not be independent of each other.
+     *
+     * @return true iff the pumping substitutions of the given decreasing loops commute pairwise and their
+     *         result substitutions do not interfere with the pumping substitutions
+     */
+    public static boolean haveCompatibleSubstitutions(final Collection<DecreasingLoop> decreasingLoops) {
         final Set<TRSSubstitution> thetas = decreasingLoops.stream().map(DecreasingLoop::theta).collect(Collectors.toSet());
         assert !thetas.contains(null);
         if (!commute(thetas)) {
-            return false;
-        }
-        final Set<Position> positions = decreasingLoops.stream().map(DecreasingLoop::getPi).collect(Collectors.toSet());
-        if (!areIndependent(positions)) {
             return false;
         }
         final Set<TRSVariable> varsInDomain = thetas.stream().flatMap(theta -> theta.getDomain().stream()).collect(Collectors.toSet());

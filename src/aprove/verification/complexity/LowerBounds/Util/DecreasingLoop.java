@@ -44,7 +44,7 @@ public class DecreasingLoop implements Exportable {
      * @return true iff no position was abstracted -> we have an ordinary loop
      */
     public boolean isNonDecreasing() {
-        return this.abstractedLhs.equals(rhs);
+        return this.abstractedLhs.equals(this.lhs);
     }
 
     public TRSSubstitution sigma() {
