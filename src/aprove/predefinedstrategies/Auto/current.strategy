@@ -2068,6 +2068,7 @@ cpx_ptrs = CombineParallel(
                ),
                Solve(ptrs_polo),
                Solve(ptrs_polo_exp),
+               Timer(20000, PTRS_Cpx_DecreasingLoop),
                Timer(20000,
 	              PTRS_Cpx_LoopFinder[Allcuts = True]
 	           )
@@ -2077,7 +2078,8 @@ cpx_ptrs_i = CombineParallel(
                PTRS_Cpx_DecidableRNT,
                Solve(PTRS_Cpx_DerivationalToRuntimeProcessor : RunDefaultStrategyForObligation),
                Solve(ptrs_polo),
-               Solve(ptrs_polo_exp)
+               Solve(ptrs_polo_exp),
+               Timer(20000, PTRS_Cpx_DecreasingLoop)
              )
 
 cpx_ptrs_o = CombineParallel(
@@ -2091,14 +2093,16 @@ cpx_ptrs_b = CombineParallel(
                PTRS_Cpx_DecidableRNT,
                Solve(PTRS_Cpx_ToInnermost : RunDefaultStrategyForObligation),
                Solve(ptrs_polo),
-               Solve(ptrs_polo_exp)
+               Solve(ptrs_polo_exp),
+               Timer(20000, PTRS_Cpx_DecreasingLoop)
              )
           
 cpx_ptrs_i_b = CombineParallel(
                PTRS_Cpx_DecidableRNT,
                Solve(PTRS_Cpx_ToPQTRS : cpx_pqtrs_i),
                Solve(ptrs_polo),
-               Solve(ptrs_polo_exp)
+               Solve(ptrs_polo_exp),
+               Timer(20000, PTRS_Cpx_DecreasingLoop)
              )
 
 cpx_pqtrs_i = CombineParallel(

@@ -1,6 +1,9 @@
 package aprove.verification.probabilistic.Complexity.PTRSProblem.Processors;
 
+import aprove.cli.Certifier;
 import aprove.prooftree.Export.Utility.*;
+import aprove.runtime.Options;
+import aprove.verification.dpframework.BasicStructures.RewriteStrategy;
 import aprove.prooftree.Proofs.*;
 import aprove.strategies.Abortions.*;
 import aprove.strategies.Annotations.*;
@@ -48,9 +51,22 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     // isApplicable
     // ================================================================================
 
+    /**
+     * The processor is applicable to PTRSs with full or (sequential) innermost rewriting.
+     *
+     * Outermost and parallel strategies are excluded: narrowing does not respect outermost
+     * redex selection, and under parallel rewriting several redexes are contracted in one step,
+     * so the expected number of steps of a found loop is no lower bound anymore.
+     *
+     * In contrast to {@code CpxTrsDecreasingLoopProcessor}, no S-termination check is needed for
+     * innermost, since a PTRS has no relative rules. As there, proofs cannot be certified.
+     */
     @Override
     protected boolean isCpxPTRSApplicable(PTRS_Cpx_Problem obl) {
-        return false;
+        final RewriteStrategy strategy = obl.getRewriteStrategy();
+        return (strategy == RewriteStrategy.FULL || strategy == RewriteStrategy.INNERMOST)
+            && !obl.getProbabilisticRules().isEmpty()
+            && Options.certifier == Certifier.NONE;
     }
 
     // ================================================================================
@@ -95,6 +111,7 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
 
 
     private Optional<PTRSDecreasingLoopProof> analyze (final ProbabilisticRule rule, final Abortion  aborter) {
+        // Deterministic case
         final TRSFunctionApplication lhs = rule.getLeft();
         if(rule.getRight().isDeterministic()) {
             final TRSTerm rhs = rule.getRight().getSupport().iterator().next();
@@ -104,11 +121,10 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             return PTRS_Cpx_DecreasingLoopProcessor.analyzeDeterministic(rule, lhs, (TRSFunctionApplication) rhs, aborter);
         }
 
-        // Probabilistic case: the loops are seen as a branching process. expDecLoops is the expected
-        // number of loop copies a single step creates, expNonDecLoops the same for non-decreasing loops only.
-        final List<Set<DecreasingLoop>> loopsPerBranch = new ArrayList<>();
+        // Probabilistic case: the loops are seen as a branching process. The expected number of loop
+        // copies a single step creates decides the bound, see selectCompatibleLoops.
+        final List<WeightedLoop> candidates = new ArrayList<>();
         final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
-        BigFraction expDecLoops = BigFraction.ZERO;
         BigFraction expNonDecLoops = BigFraction.ZERO;
         for(final Map.Entry<Pair<TRSTerm, BigFraction>, Integer> e: rule.getRight().getProbabilityMapping().entrySet()) {
             final TRSTerm branch = e.getKey().getKey();
@@ -116,20 +132,21 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
                 continue;
             }
             final Set<DecreasingLoop> loops = findDecreasingLoops(lhs, (TRSFunctionApplication) branch, aborter);
-            if (!loops.isEmpty()) {
-                // TODO: only include compatible loops -> one version greedy per step, one version over all branches
-                // probability of the branch times its multiplicity in the multi-distribution
-                final BigFraction weight = e.getKey().getValue().multiply(e.getValue());
-                loopsPerBranch.add(loops);
-                expDecLoops = expDecLoops.add(weight.multiply(loops.size()));
-
-                final Set<DecreasingLoop> branchNonDecLoops = PTRS_Cpx_DecreasingLoopProcessor.independentNonDecreasingLoops(loops);
-                nonDecLoops.addAll(branchNonDecLoops);
-                expNonDecLoops = expNonDecLoops.add(weight.multiply(branchNonDecLoops.size()));
+            if (loops.isEmpty()) {
+                continue;
             }
+            // probability of the branch times its multiplicity in the multi-distribution
+            final BigFraction weight = e.getKey().getValue().multiply(e.getValue());
+            for (final DecreasingLoop loop : loops) {
+                candidates.add(new WeightedLoop(e.getKey(), loop, weight));
+            }
+
+            final Set<DecreasingLoop> branchNonDecLoops = PTRS_Cpx_DecreasingLoopProcessor.independentNonDecreasingLoops(loops);
+            nonDecLoops.addAll(branchNonDecLoops);
+            expNonDecLoops = expNonDecLoops.add(weight.multiply(branchNonDecLoops.size()));
         }
 
-        if (loopsPerBranch.isEmpty()) {
+        if (candidates.isEmpty()) {
             return Optional.empty();
         }
 
@@ -139,23 +156,126 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, nonDecLoops));
         }
 
-        final int cmp = expDecLoops.compareTo(BigFraction.ONE);
-        if(cmp < 0){
-            return Optional.empty();
-        }
-        for (final Set<DecreasingLoop> loops : loopsPerBranch) {
-            if (!DecreasingLoopUtil.areCompatible(loops)) {
-                return Optional.empty();
-            }
-        }
-        final Set<DecreasingLoop> allLoops = new LinkedHashSet<>();
-        loopsPerBranch.forEach(allLoops::addAll);
-        if (!DecreasingLoopUtil.haveCompatibleSubstitutions(allLoops)) {
+        final LoopSelection selection = selectCompatibleLoops(candidates, aborter);
+        final int cmp = selection.expectedCopies().compareTo(BigFraction.ONE);
+        if (cmp < 0) {
             return Optional.empty();
         }
         final ComplexityValue bound = cmp == 0 ? ComplexityValue.linear() : ComplexityValue.exponential();
-        return Optional.of(new PTRSDecreasingLoopProof(bound, rule, allLoops));
+        return Optional.of(new PTRSDecreasingLoopProof(bound, rule, selection.decreasingLoops()));
+    }
 
+    // ================================================================================
+    // Selection of compatible loops (probabilistic case)
+    // ================================================================================
+
+    /**
+     * A decreasing loop found in one branch of a probabilistic rule.
+     *
+     * @param branch the (term, probability) entry of the multi-distribution the loop lies in
+     * @param loop the decreasing loop
+     * @param weight the expected number of copies this loop creates in one step, i.e., the
+     *        probability of the branch times its multiplicity
+     */
+    private record WeightedLoop(Pair<TRSTerm, BigFraction> branch, DecreasingLoop loop, BigFraction weight) {
+    }
+
+    /**
+     * A compatible set of loops together with the expected number of copies they create in one step.
+     */
+    private record LoopSelection(List<WeightedLoop> loops, BigFraction expectedCopies) {
+
+        Set<DecreasingLoop> decreasingLoops() {
+            final Set<DecreasingLoop> res = new LinkedHashSet<>();
+            this.loops.forEach(c -> res.add(c.loop()));
+            return res;
+        }
+    }
+
+    /**
+     * Selects a compatible subset of the candidates with as many expected copies as possible.
+     * Only the thresholds matter: more than one expected copy gives an exponential bound, exactly one
+     * a linear bound. The search therefore stops as soon as more than one copy is reached.
+     *
+     * Compatibility is closed under subsets, so loops can be added one by one. First, a greedy pass adds
+     * the loops in order of decreasing weight whenever the selection stays compatible. If that does not
+     * exceed one copy and there are at most {@link Arguments#maxLoopsForExhaustiveSearch} candidates,
+     * all subsets are tried.
+     *
+     * @param candidates all loops found in the branches of the rule
+     * @param aborter checked once per examined set
+     * @return the best compatible selection found, possibly with less than one expected copy
+     */
+    private LoopSelection selectCompatibleLoops(final List<WeightedLoop> candidates, final Abortion aborter) {
+        final List<WeightedLoop> sorted = new ArrayList<>(candidates);
+        sorted.sort(Comparator.comparing(WeightedLoop::weight, Comparator.reverseOrder()));
+
+        // greedy pass
+        final List<WeightedLoop> greedy = new ArrayList<>();
+        BigFraction greedyCopies = BigFraction.ZERO;
+        for (final WeightedLoop candidate : sorted) {
+            aborter.checkAbortion();
+            greedy.add(candidate);
+            if (PTRS_Cpx_DecreasingLoopProcessor.areCompatible(greedy)) {
+                greedyCopies = greedyCopies.add(candidate.weight());
+                if (greedyCopies.compareTo(BigFraction.ONE) > 0) {
+                    return new LoopSelection(new ArrayList<>(greedy), greedyCopies);
+                }
+            } else {
+                greedy.remove(greedy.size() - 1);
+            }
+        }
+        LoopSelection best = new LoopSelection(new ArrayList<>(greedy), greedyCopies);
+        // the subsets are enumerated as bits of a long, so more than 62 candidates are never searched exhaustively
+        if (greedy.size() == sorted.size() || sorted.size() > Math.min(this.args.maxLoopsForExhaustiveSearch, 62)) {
+            return best;
+        }
+
+        // exhaustive search over all non-empty subsets
+        final int n = sorted.size();
+        for (long mask = 1; mask < (1L << n); mask++) {
+            aborter.checkAbortion();
+            final List<WeightedLoop> subset = new ArrayList<>();
+            BigFraction copies = BigFraction.ZERO;
+            for (int i = 0; i < n; i++) {
+                if ((mask & (1L << i)) != 0) {
+                    subset.add(sorted.get(i));
+                    copies = copies.add(sorted.get(i).weight());
+                }
+            }
+            // checking compatibility is the expensive part, so only do it if the subset could improve
+            if (copies.compareTo(best.expectedCopies()) <= 0 || !PTRS_Cpx_DecreasingLoopProcessor.areCompatible(subset)) {
+                continue;
+            }
+            best = new LoopSelection(subset, copies);
+            if (copies.compareTo(BigFraction.ONE) > 0) {
+                break;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Loops in the same branch must be compatible as in the deterministic case, including independent
+     * positions. Across branches, only the substitutions have to be compatible, since loops in
+     * different branches lie in different terms.
+     *
+     * @param selection the loops to check
+     * @return true iff the selected loops can be pumped together
+     */
+    private static boolean areCompatible(final Collection<WeightedLoop> selection) {
+        final Map<Pair<TRSTerm, BigFraction>, Set<DecreasingLoop>> loopsPerBranch = new LinkedHashMap<>();
+        final Set<DecreasingLoop> allLoops = new LinkedHashSet<>();
+        for (final WeightedLoop c : selection) {
+            loopsPerBranch.computeIfAbsent(c.branch(), k -> new LinkedHashSet<>()).add(c.loop());
+            allLoops.add(c.loop());
+        }
+        for (final Set<DecreasingLoop> loops : loopsPerBranch.values()) {
+            if (!DecreasingLoopUtil.areCompatible(loops)) {
+                return false;
+            }
+        }
+        return DecreasingLoopUtil.haveCompatibleSubstitutions(allLoops);
     }
 
     /**
@@ -329,5 +449,11 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
          * Maximal number of terms in the narrowing tree (the paper uses 100).
          */
         public int maxTerms = 100;
+
+        /**
+         * Maximal number of loops in a probabilistic rule for which all subsets are tried when selecting
+         * compatible loops. Above this, only the greedy selection is used (2^n subsets).
+         */
+        public int maxLoopsForExhaustiveSearch = 10;
     }
 }

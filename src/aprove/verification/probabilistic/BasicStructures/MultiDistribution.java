@@ -53,7 +53,8 @@ public class MultiDistribution<T> implements
             final BigFraction prob = entry.getKey().getValue();
             final Integer amount = entry.getValue();
             if (prob.compareTo(BigFraction.ZERO) > 0) {
-                this.supportToProbability.put(elem, prob.multiply(amount));
+                // the same element can occur with different probabilities, so the masses are added up
+                this.supportToProbability.merge(elem, prob.multiply(amount), BigFraction::add);
             }
         }
     }

@@ -1840,6 +1840,7 @@ declare ADP_SAST_ProbabilityRemovalProcessor = aprove.verification.probabilistic
 
 #Complexity PTRS Processors
 declare PTRS_Cpx_LoopFinder = aprove.verification.probabilistic.Complexity.PTRSProblem.Processors.PTRS_Cpx_LoopFinderProcessor
+declare PTRS_Cpx_DecreasingLoop = aprove.verification.probabilistic.Complexity.PTRSProblem.Processors.PTRS_Cpx_DecreasingLoopProcessor
 declare PTRS_Cpx_DirectPOLO = aprove.verification.probabilistic.Complexity.PTRSProblem.Processors.PTRS_Cpx_DirectPoloProcessor
 declare PTRS_Cpx_DecidableRNT = aprove.verification.probabilistic.Complexity.PTRSProblem.Processors.PTRS_Cpx_DecidableRNTProcessor
 declare PTRS_Cpx_ToPQTRS = aprove.verification.probabilistic.Complexity.PTRSProblem.Processors.PTRS_Cpx_ToPQTRSProcessor
