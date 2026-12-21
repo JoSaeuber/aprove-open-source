@@ -1,0 +1,4 @@
+(format PTRS)
+(fun f 1)
+(fun a 0)
+(prule (f (f x)) ((a :prob 1) ((f (f (f x))) :prob 1)))

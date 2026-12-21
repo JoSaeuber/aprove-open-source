@@ -1,0 +1,6 @@
+(format PTRS)
+(fun f 2)
+(fun s 1)
+(fun c 1)
+(fun h 11)
+(prule (f (s x) (s y)) (((f x (s (c y))) :prob 3) ((h (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y) (f (s x) y)) :prob 2)))

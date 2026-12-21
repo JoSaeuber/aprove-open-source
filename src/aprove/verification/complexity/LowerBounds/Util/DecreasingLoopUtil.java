@@ -141,19 +141,36 @@ public final class DecreasingLoopUtil {
         if (!commute(thetas)) {
             return false;
         }
-        final Set<TRSVariable> varsInDomain = thetas.stream().flatMap(theta -> theta.getDomain().stream()).collect(Collectors.toSet());
-        final Set<TRSVariable> varsInCodomain = thetas.stream().flatMap(theta -> theta.getVariablesInCodomain().stream()).collect(Collectors.toSet());
         final Set<TRSSubstitution> sigmas = decreasingLoops.stream().map(DecreasingLoop::sigma).collect(Collectors.toSet());
         assert !sigmas.contains(null);
         for (final TRSSubstitution sigma : sigmas) {
-            if (!Collection_Util.areDisjoint(sigma.getDomain(), varsInCodomain)) {
+            if (!doesNotInterfere(sigma, thetas)) {
                 return false;
             }
-            for (final TRSTerm t : sigma.getCodomain()) {
-                final Set<TRSVariable> intersection = Collection_Util.intersection(t.getVariables(), varsInDomain);
-                if (intersection.size() > 1) {
-                    return false;
-                }
+        }
+        return true;
+    }
+
+    /**
+     * The condition of {@link #haveCompatibleSubstitutions(Collection)} for a single result substitution.
+     * It depends on the whole set of pumping substitutions, not only on pairs of them, since it refers to
+     * the union of their domains.
+     *
+     * @param sigma a result substitution
+     * @param thetas the pumping substitutions of all loops that are used together
+     * @return true iff the domain of sigma contains no variable of the codomains of thetas and no term in the
+     *         codomain of sigma contains more than one variable of the domains of thetas
+     */
+    public static boolean doesNotInterfere(final TRSSubstitution sigma, final Collection<TRSSubstitution> thetas) {
+        final Set<TRSVariable> varsInDomain = thetas.stream().flatMap(theta -> theta.getDomain().stream()).collect(Collectors.toSet());
+        final Set<TRSVariable> varsInCodomain = thetas.stream().flatMap(theta -> theta.getVariablesInCodomain().stream()).collect(Collectors.toSet());
+        if (!Collection_Util.areDisjoint(sigma.getDomain(), varsInCodomain)) {
+            return false;
+        }
+        for (final TRSTerm t : sigma.getCodomain()) {
+            final Set<TRSVariable> intersection = Collection_Util.intersection(t.getVariables(), varsInDomain);
+            if (intersection.size() > 1) {
+                return false;
             }
         }
         return true;

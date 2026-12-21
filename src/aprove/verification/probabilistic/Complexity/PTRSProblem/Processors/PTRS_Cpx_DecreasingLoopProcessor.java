@@ -12,7 +12,9 @@ import aprove.verification.complexity.LowerBounds.Util.DecreasingLoopUtil;
 import aprove.verification.complexity.LowerBounds.Util.Renaming.RenamingCentral;
 import aprove.verification.dpframework.BasicStructures.Position;
 import aprove.verification.dpframework.BasicStructures.TRSFunctionApplication;
+import aprove.verification.dpframework.BasicStructures.TRSSubstitution;
 import aprove.verification.dpframework.BasicStructures.TRSTerm;
+import aprove.verification.dpframework.Utility.NonLoop.Utils;
 import aprove.verification.dpframework.Result;
 import aprove.verification.oldframework.BasicStructures.Substitution;
 import aprove.verification.oldframework.Utility.GenericStructures.Pair;
@@ -24,6 +26,8 @@ import aprove.verification.oldframework.Utility.*;
 import org.apache.commons.math3.fraction.BigFraction;
 
 import java.util.*;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.*;
 
 /**
@@ -135,294 +139,386 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
 
 
     /**
-     * determine the lower bound for a single probabilistic rules depending on the expected number of
-     * compatible decreasing loops,
-     * if the rule is deterministic fall back to algorithm for TRSs
-     * otherwise: for every term in the rhs: find all decreasing loops and weigh them by multiplicity and probability
-     * finally determines the maximum achievable expected number of compatible dec loops
+     * Determines the lower bound for a single rewrite sequence lhs ->+ {p_1: r_1, ..., p_k: r_k}.
+     *
+     * The loops are seen as a branching process: every branch r_b creates copies of the loop, and
+     * mu = sum_b weight_b * (number of loop occurrences used in r_b) is the expected number of copies
+     * created by one step, where weight_b is the probability of r_b times its multiplicity.
+     * First, non-decreasing loops are counted, see {@link #maxNonOverlapping}: if they alone give mu >= 1,
+     * the expected runtime is infinite. Otherwise, the compatible decreasing loops with the largest mu are
+     * selected, see {@link #selectCompatibleLoops}: mu = 1 gives a linear and mu > 1 an exponential bound.
+     * A deterministic rule is the special case of a single branch with weight 1.
+     *
      * @param rule the rewrite sequence to analyze, its lhs has to be linear
      * @param aborter passed on to the search for loops and for compatible selections
      * @return the proof for the lower bound found, or empty if the loops give no bound
      */
-    private Optional<PTRSDecreasingLoopProof> analyze (final ProbabilisticRule rule, final Abortion  aborter) {
-        // Deterministic case
+    private Optional<PTRSDecreasingLoopProof> analyze(final ProbabilisticRule rule, final Abortion aborter) {
         final TRSFunctionApplication lhs = rule.getLeft();
-        if(rule.getRight().isDeterministic()) {
-            final TRSTerm rhs = rule.getRight().getSupport().iterator().next();
-            if (rhs.isVariable()){
-                return Optional.empty();
-            }
-            return PTRS_Cpx_DecreasingLoopProcessor.analyzeDeterministic(rule, lhs, (TRSFunctionApplication) rhs, aborter);
-        }
-
-        // Probabilistic case: the loops are seen as a branching process. The expected number of loop
-        // copies a single step creates decides the bound, see selectCompatibleLoops.
-        final List<WeightedLoop> candidates = new ArrayList<>();
-        final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
-        BigFraction expNonDecLoops = BigFraction.ZERO;
-        for(final Map.Entry<Pair<TRSTerm, BigFraction>, Integer> e: rule.getRight().getProbabilityMapping().entrySet()) {
-            final TRSTerm branch = e.getKey().getKey();
-            if(branch.isVariable()) {
+        final List<Branch> branches = new ArrayList<>();
+        for (final Map.Entry<Pair<TRSTerm, BigFraction>, Integer> e : rule.getRight().getProbabilityMapping().entrySet()) {
+            final TRSTerm term = e.getKey().getKey();
+            if (term.isVariable()) {
                 continue;
             }
-            final Set<DecreasingLoop> loops = findDecreasingLoops(lhs, (TRSFunctionApplication) branch, aborter);
-            if (loops.isEmpty()) {
-                continue;
+            final Map<Position, DecreasingLoop> loops = PTRS_Cpx_DecreasingLoopProcessor.findDecreasingLoops(lhs, (TRSFunctionApplication) term, aborter);
+            if (!loops.isEmpty()) {
+                // probability of the branch times its multiplicity in the multi-distribution
+                final BigFraction weight = e.getKey().getValue().multiply(e.getValue());
+                branches.add(new Branch((TRSFunctionApplication) term, weight, loops));
             }
-            // probability of the branch times its multiplicity in the multi-distribution
-            final BigFraction weight = e.getKey().getValue().multiply(e.getValue());
-            for (final DecreasingLoop loop : loops) {
-                candidates.add(new WeightedLoop(e.getKey(), loop, weight));
-            }
-
-            final Set<DecreasingLoop> branchNonDecLoops = PTRS_Cpx_DecreasingLoopProcessor.independentNonDecreasingLoops(loops);
-            nonDecLoops.addAll(branchNonDecLoops);
-            expNonDecLoops = expNonDecLoops.add(weight.multiply(branchNonDecLoops.size()));
         }
-
-        if (candidates.isEmpty()) {
+        if (branches.isEmpty()) {
             return Optional.empty();
         }
 
         // Non-decreasing loops reproduce an instance of lhs, so the copies never shrink. If they alone
         // create at least one copy in expectation, the expected runtime is infinite.
-        if (expNonDecLoops.compareTo(BigFraction.ONE) >= 0) {
-            return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, nonDecLoops));
+        final LoopSelection nonDec = PTRS_Cpx_DecreasingLoopProcessor.maxNonOverlapping(lhs, branches);
+        if (nonDec.expectedCopies().compareTo(BigFraction.ONE) >= 0) {
+            return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, nonDec.loops(), nonDec.expectedCopies()));
         }
 
-        final LoopSelection selection = selectCompatibleLoops(candidates, aborter);
+        final LoopSelection selection = this.selectCompatibleLoops(branches, aborter);
         final int cmp = selection.expectedCopies().compareTo(BigFraction.ONE);
         if (cmp < 0) {
+            // A single decreasing loop gives a linear bound without any condition on its result
+            // substitution. In the probabilistic case, the conditions are kept, since copies of
+            // different branches are combined.
+            if (rule.getRight().isDeterministic()) {
+                final DecreasingLoop loop = branches.getFirst().loops().values().iterator().next();
+                return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.linear(), rule, Collections.singleton(loop), BigFraction.ONE));
+            }
             return Optional.empty();
         }
         final ComplexityValue bound = cmp == 0 ? ComplexityValue.linear() : ComplexityValue.exponential();
-        return Optional.of(new PTRSDecreasingLoopProof(bound, rule, selection.decreasingLoops()));
+        return Optional.of(new PTRSDecreasingLoopProof(bound, rule, selection.loops(), selection.expectedCopies()));
     }
 
     // ================================================================================
-    // Selection of compatible loops (probabilistic case)
+    // Counting loop occurrences
     // ================================================================================
 
     /**
-     * A decreasing loop found in one branch of a probabilistic rule.
+     * A term of the rhs of the analyzed rewrite sequence that contains at least one loop.
      *
-     * @param branch the (term, probability) entry of the multi-distribution the loop lies in
-     * @param loop the decreasing loop
-     * @param weight the expected number of copies this loop creates in one step, i.e., the
-     *        probability of the branch times its multiplicity
+     * @param term the term
+     * @param weight the expected number of times this term is created by one step, i.e., its probability
+     *        times its multiplicity in the multi-distribution
+     * @param loops the loop at each position of term, see {@link #findDecreasingLoops}
      */
-    private record WeightedLoop(Pair<TRSTerm, BigFraction> branch, DecreasingLoop loop, BigFraction weight) {
+    private record Branch(TRSFunctionApplication term, BigFraction weight, Map<Position, DecreasingLoop> loops) {
     }
 
     /**
-     * A compatible set of loops together with the expected number of copies they create in one step.
+     * A set of loops together with the expected number of copies they create in one step.
      *
      * @param loops the selected loops
-     * @param expectedCopies the sum of the weights of loops
+     * @param expectedCopies mu, i.e., the sum of the weights of the branches of the loops
      */
-    private record LoopSelection(List<WeightedLoop> loops, BigFraction expectedCopies) {
+    private record LoopSelection(Set<DecreasingLoop> loops, BigFraction expectedCopies) {
 
-        /**
-         * @return the selected loops without their branches and weights
-         */
-        Set<DecreasingLoop> decreasingLoops() {
-            final Set<DecreasingLoop> res = new LinkedHashSet<>();
-            this.loops.forEach(c -> res.add(c.loop()));
-            return res;
+        static final LoopSelection EMPTY = new LoopSelection(Collections.emptySet(), BigFraction.ZERO);
+    }
+
+    /**
+     * Maximal set of occurrences in a term, see {@link #maxOccurrences}.
+     *
+     * @param count the number of occurrences
+     * @param positions their positions
+     */
+    private record Occurrences(int count, List<Position> positions) {
+
+        static final Occurrences EMPTY = new Occurrences(0, Collections.emptyList());
+
+        Occurrences plus(final Occurrences other) {
+            if (other.count == 0) {
+                return this;
+            }
+            if (this.count == 0) {
+                return other;
+            }
+            final List<Position> all = new ArrayList<>(this.positions);
+            all.addAll(other.positions);
+            return new Occurrences(this.count + other.count, all);
         }
     }
 
     /**
-     * Selects compatible loops such that the expected number of copies gives the best possible bound.
-     * First, loops are added greedily in order of decreasing weight. If a better bound is still possible
-     * and there are at most {@link Arguments#maxLoopsForExhaustiveSearch} candidates, all subsets are tried.
+     * Computes a maximal set of occurrences in term such that no two of them overlap: an occurrence at
+     * position q lies either parallel to an occurrence at p or below p.h for one of the holes h of p.
+     * Without holes, the occurrences are at pairwise parallel positions. This is a dynamic programming
+     * over the term, as Algorithm 9 in Kassing's thesis:
+     * beta(p) = sum over the children c of p of alpha(c),
+     * alpha(p) = max(beta(p), 1 + sum over the holes h of p of alpha(p.h)) if there is an occurrence at p,
+     * and alpha(p) = beta(p) otherwise.
      *
-     * @param candidates all loops found in the branches of the rule
-     * @param aborter checked once per examined candidate or subset
+     * @param term the term to search
+     * @param isOccurrence decides whether there is an occurrence at a position of term
+     * @param holes the positions relative to an occurrence below which further occurrences may lie
+     * @return a maximal set of occurrences
+     */
+    private static Occurrences maxOccurrences(final TRSTerm term,
+                                              final Predicate<Position> isOccurrence,
+                                              final Function<Position, List<Position>> holes) {
+        return PTRS_Cpx_DecreasingLoopProcessor.maxOccurrences(term, term, Position.EPSILON, isOccurrence, holes, new HashMap<>());
+    }
+
+    /**
+     * See {@link #maxOccurrences(TRSTerm, Predicate, Function)}.
+     *
+     * @param subterm the subterm of term at position p
+     * @param memo alpha for all positions computed so far, since a subterm is reached both as a child and
+     *        through a hole
+     */
+    private static Occurrences maxOccurrences(final TRSTerm term,
+                                              final TRSTerm subterm,
+                                              final Position p,
+                                              final Predicate<Position> isOccurrence,
+                                              final Function<Position, List<Position>> holes,
+                                              final Map<Position, Occurrences> memo) {
+        if (subterm.isVariable()) {
+            return Occurrences.EMPTY;
+        }
+        final Occurrences known = memo.get(p);
+        if (known != null) {
+            return known;
+        }
+        Occurrences beta = Occurrences.EMPTY;
+        final List<TRSTerm> arguments = ((TRSFunctionApplication) subterm).getArguments();
+        for (int i = 0; i < arguments.size(); i++) {
+            beta = beta.plus(PTRS_Cpx_DecreasingLoopProcessor.maxOccurrences(term, arguments.get(i), p.append(i), isOccurrence, holes, memo));
+        }
+        Occurrences alpha = beta;
+        if (isOccurrence.test(p)) {
+            Occurrences take = new Occurrences(1, Collections.singletonList(p));
+            for (final Position hole : holes.apply(p)) {
+                final Position q = p.append(hole);
+                take = take.plus(PTRS_Cpx_DecreasingLoopProcessor.maxOccurrences(term, term.getSubterm(q), q, isOccurrence, holes, memo));
+            }
+            if (take.count() > beta.count()) {
+                alpha = take;
+            }
+        }
+        memo.put(p, alpha);
+        return alpha;
+    }
+
+    /**
+     * Counts the non-decreasing loops, i.e., the instances of lhs in the branches. Two instances may be
+     * nested if one lies below a variable position of the other one (maxNO in Kassing's thesis, Thm. 9.2.6).
+     * As lhs is linear, every instance can be rewritten with the analyzed rewrite sequence, so no conditions on
+     * the result substitutions are needed.
+     *
+     * @param lhs the linear lhs of the analyzed rewrite sequence
+     * @param branches the branches of the rewrite sequence
+     * @return the non-decreasing loops of a maximal set of non-overlapping instances in every branch, together
+     *         with the expected number of instances
+     */
+    private static LoopSelection maxNonOverlapping(final TRSFunctionApplication lhs, final List<Branch> branches) {
+        final List<Position> varPositions = new ArrayList<>();
+        lhs.getVariablePositions().values().forEach(varPositions::addAll);
+        final Set<DecreasingLoop> loops = new LinkedHashSet<>();
+        BigFraction copies = BigFraction.ZERO;
+        for (final Branch b : branches) {
+            final Occurrences occ = PTRS_Cpx_DecreasingLoopProcessor.maxOccurrences(b.term(),
+                    p -> b.loops().containsKey(p) && b.loops().get(p).isNonDecreasing(),
+                    p -> varPositions);
+            occ.positions().forEach(p -> loops.add(b.loops().get(p)));
+            copies = copies.add(b.weight().multiply(occ.count()));
+        }
+        return new LoopSelection(loops, copies);
+    }
+
+    // ================================================================================
+    // Selection of compatible loops
+    // ================================================================================
+
+    /**
+     * Selects compatible loops with the largest expected number of copies.
+     *
+     * Two loops have the same type iff they have the same abstracted lhs, i.e., the same pumping substitution.
+     * For a set of types T, a loop of a type in T can be used iff its result substitution does not interfere
+     * with the pumping substitutions of T, see {@link DecreasingLoopUtil#doesNotInterfere}. Every set of such
+     * loops whose positions are parallel within each branch is compatible. So for each set of types with
+     * commuting pumping substitutions, the maximal number of usable loops at parallel positions is
+     * computed for every branch, see {@link #maxOccurrences}. If {@link Arguments#nestedDecreasingLoops}
+     * is set, loops may also be nested below the non-abstracted variables of each other.
+     *
+     * All sets of types are tried if there are at most {@link Arguments#maxTypesForExhaustiveSearch} types,
+     * otherwise types are added greedily.
+     *
+     * @param branches the branches of the rewrite sequence
+     * @param aborter checked once per examined set of types
      * @return the best selection found, possibly with less than one expected copy
      */
-    private LoopSelection selectCompatibleLoops(final List<WeightedLoop> candidates, final Abortion aborter) {
-        final List<WeightedLoop> sorted = new ArrayList<>(candidates);
-        sorted.sort(Comparator.comparing(WeightedLoop::weight, Comparator.reverseOrder()));
-
-        // greedy pass
-        final List<WeightedLoop> greedy = new ArrayList<>();
-        BigFraction greedyCopies = BigFraction.ZERO;
-        for (final WeightedLoop candidate : sorted) {
-            aborter.checkAbortion();
-            greedy.add(candidate);
-            if (PTRS_Cpx_DecreasingLoopProcessor.areCompatible(greedy)) {
-                greedyCopies = greedyCopies.add(candidate.weight());
-                if (greedyCopies.compareTo(BigFraction.ONE) > 0) {
-                    return new LoopSelection(new ArrayList<>(greedy), greedyCopies);
-                }
-            } else {
-                greedy.remove(greedy.size() - 1);
+    private LoopSelection selectCompatibleLoops(final List<Branch> branches, final Abortion aborter) {
+        final Map<TRSTerm, TRSSubstitution> thetaOfType = new LinkedHashMap<>();
+        for (final Branch b : branches) {
+            for (final DecreasingLoop loop : b.loops().values()) {
+                thetaOfType.computeIfAbsent(loop.getAbstractedLhs(), t -> loop.theta());
             }
         }
-        LoopSelection best = new LoopSelection(new ArrayList<>(greedy), greedyCopies);
-
-        // Only the class of the expected copies (< 1, = 1, > 1) decides the bound. Even the set of all
-        // candidates is an upper bound for every subset, so if it cannot reach a better class than the
-        // greedy selection, the exhaustive search cannot improve the bound. This also covers the case
-        // that greedy already took all candidates.
-        BigFraction totalCopies = BigFraction.ZERO;
-        for (final WeightedLoop candidate : sorted) {
-            totalCopies = totalCopies.add(candidate.weight());
-        }
-        if (PTRS_Cpx_DecreasingLoopProcessor.boundClass(totalCopies) <= PTRS_Cpx_DecreasingLoopProcessor.boundClass(greedyCopies)) {
-            return best;
-        }
-        // the subsets are enumerated as bits of a long, so more than 62 candidates are never searched exhaustively
-        if (sorted.size() > Math.min(this.args.maxLoopsForExhaustiveSearch, 62)) {
-            return best;
+        final List<TRSTerm> types = new ArrayList<>(thetaOfType.keySet());
+        final int n = types.size();
+        final boolean[][] commute = new boolean[n][n];
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                commute[i][j] = i == j || Utils.commutative(thetaOfType.get(types.get(i)), thetaOfType.get(types.get(j)));
+            }
         }
 
-        // exhaustive search over all non-empty subsets
-        final int n = sorted.size();
-        for (long mask = 1; mask < (1L << n); mask++) {
-            aborter.checkAbortion();
-            final List<WeightedLoop> subset = new ArrayList<>();
-            BigFraction copies = BigFraction.ZERO;
-            for (int i = 0; i < n; i++) {
-                if ((mask & (1L << i)) != 0) {
-                    subset.add(sorted.get(i));
-                    copies = copies.add(sorted.get(i).weight());
+        LoopSelection best = LoopSelection.EMPTY;
+        // the sets of types are enumerated as bits of a long, so more than 62 types are never searched exhaustively
+        if (n <= Math.min(this.args.maxTypesForExhaustiveSearch, 62)) {
+            for (long mask = 1; mask < (1L << n); mask++) {
+                aborter.checkAbortion();
+                final List<Integer> set = new ArrayList<>();
+                for (int i = 0; i < n; i++) {
+                    if ((mask & (1L << i)) != 0) {
+                        set.add(i);
+                    }
+                }
+                if (!PTRS_Cpx_DecreasingLoopProcessor.pairwiseCommute(set, commute)) {
+                    continue;
+                }
+                final LoopSelection s = this.evaluate(branches, PTRS_Cpx_DecreasingLoopProcessor.typesOf(set, types), thetaOfType);
+                if (s.expectedCopies().compareTo(best.expectedCopies()) > 0) {
+                    best = s;
+                    if (best.expectedCopies().compareTo(BigFraction.ONE) > 0) {
+                        break;
+                    }
                 }
             }
-            // checking compatibility is the expensive part, so only do it if the subset reaches a better
-            // class than the best selection so far; a larger value within the same class gives the same bound
-            if (PTRS_Cpx_DecreasingLoopProcessor.boundClass(copies) <= PTRS_Cpx_DecreasingLoopProcessor.boundClass(best.expectedCopies())
-                    || !PTRS_Cpx_DecreasingLoopProcessor.areCompatible(subset)) {
-                continue;
+            return best;
+        }
+
+        // greedy: try the types in order of the copies they create alone, keep a type if it does not make the selection worse
+        final List<Integer> order = new ArrayList<>();
+        final Map<Integer, BigFraction> alone = new HashMap<>();
+        for (int i = 0; i < n; i++) {
+            aborter.checkAbortion();
+            order.add(i);
+            alone.put(i, this.evaluate(branches, Collections.singleton(types.get(i)), thetaOfType).expectedCopies());
+        }
+        order.sort(Comparator.comparing(alone::get, Comparator.reverseOrder()));
+        final List<Integer> set = new ArrayList<>();
+        for (final int i : order) {
+            aborter.checkAbortion();
+            set.add(i);
+            if (PTRS_Cpx_DecreasingLoopProcessor.pairwiseCommute(set, commute)) {
+                final LoopSelection s = this.evaluate(branches, PTRS_Cpx_DecreasingLoopProcessor.typesOf(set, types), thetaOfType);
+                if (s.expectedCopies().compareTo(best.expectedCopies()) >= 0) {
+                    best = s;
+                    if (best.expectedCopies().compareTo(BigFraction.ONE) > 0) {
+                        break;
+                    }
+                    continue;
+                }
             }
-            best = new LoopSelection(subset, copies);
-            if (copies.compareTo(BigFraction.ONE) > 0) {
-                break;
-            }
+            set.removeLast();
         }
         return best;
     }
 
     /**
-     * @return -1 if the expected number of copies gives no bound (< 1), 0 for a linear bound (= 1),
-     *         and 1 for an exponential bound (> 1)
-     */
-    private static int boundClass(final BigFraction expectedCopies) {
-        return Integer.signum(expectedCopies.compareTo(BigFraction.ONE));
-    }
-
-
-    /**
-     * Checks whether the selected loops can be used together. Loops in the same branch must be compatible
-     * as in the deterministic case. Loops in different branches lie in different terms, so only their
-     * substitutions have to be compatible, not their positions.
+     * Computes the maximal number of usable loops of the given types in every branch, see
+     * {@link #selectCompatibleLoops}.
      *
-     * @param selection the loops to check
-     * @return true iff the selected loops are compatible
+     * @param branches the branches of the rewrite sequence
+     * @param selectedTypes the abstracted lhss of the types that may be used
+     * @param thetaOfType the pumping substitution of every type
+     * @return the selected loops and the expected number of copies they create
      */
-    private static boolean areCompatible(final Collection<WeightedLoop> selection) {
-        final Map<Pair<TRSTerm, BigFraction>, Set<DecreasingLoop>> loopsPerBranch = new LinkedHashMap<>();
-        final Set<DecreasingLoop> allLoops = new LinkedHashSet<>();
-        for (final WeightedLoop c : selection) {
-            loopsPerBranch.computeIfAbsent(c.branch(), k -> new LinkedHashSet<>()).add(c.loop());
-            allLoops.add(c.loop());
-        }
-        for (final Set<DecreasingLoop> loops : loopsPerBranch.values()) {
-            if (!DecreasingLoopUtil.areCompatible(loops)) {
-                return false;
+    private LoopSelection evaluate(final List<Branch> branches,
+                                   final Set<TRSTerm> selectedTypes,
+                                   final Map<TRSTerm, TRSSubstitution> thetaOfType) {
+        final List<TRSSubstitution> thetas = new ArrayList<>();
+        selectedTypes.forEach(t -> thetas.add(thetaOfType.get(t)));
+        final Set<DecreasingLoop> loops = new LinkedHashSet<>();
+        BigFraction copies = BigFraction.ZERO;
+        for (final Branch b : branches) {
+            final Map<Position, DecreasingLoop> usable = new HashMap<>();
+            b.loops().forEach((p, loop) -> {
+                if (selectedTypes.contains(loop.getAbstractedLhs()) && DecreasingLoopUtil.doesNotInterfere(loop.sigma(), thetas)) {
+                    usable.put(p, loop);
+                }
+            });
+            if (usable.isEmpty()) {
+                continue;
             }
+            final Function<Position, List<Position>> holes = this.args.nestedDecreasingLoops
+                    ? p -> PTRS_Cpx_DecreasingLoopProcessor.nonAbstractedVariablePositions(usable.get(p))
+                    : p -> Collections.emptyList();
+            final Occurrences occ = PTRS_Cpx_DecreasingLoopProcessor.maxOccurrences(b.term(), usable::containsKey, holes);
+            occ.positions().forEach(p -> loops.add(usable.get(p)));
+            copies = copies.add(b.weight().multiply(occ.count()));
         }
-        return DecreasingLoopUtil.haveCompatibleSubstitutions(allLoops);
+        return new LoopSelection(loops, copies);
     }
 
     /**
-     * Figure out complexity for a rule in the deterministic case. Algorithm same as in CpxTrsDecreasingLoopProcessor.
-     * @param rule the analyzed rewrite sequence lhs -> {1:rhs}, stored in the proof
-     * @param lhs the lhs of rule
-     * @param rhs the only term in the rhs of rule
-     * @param aborter checked once per position of rhs
-     * @return the proof for the best lower bound found, if any
+     * @return the variable positions of the abstracted lhs of loop that are variable positions of its lhs
+     *         as well, i.e., that were not abstracted
      */
-    private static Optional<PTRSDecreasingLoopProof> analyzeDeterministic(final ProbabilisticRule rule,
-                                                                          final TRSFunctionApplication lhs,
-                                                                          final TRSFunctionApplication rhs,
-                                                                          final Abortion aborter) {
-        final Set<DecreasingLoop> loops = PTRS_Cpx_DecreasingLoopProcessor.findDecreasingLoops(lhs, rhs, aborter);
-        for (final DecreasingLoop loop : loops) {
-            if (loop.isNonDecreasing()) {
-                return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.infinite(), rule, Collections.singleton(loop)));
+    private static List<Position> nonAbstractedVariablePositions(final DecreasingLoop loop) {
+        final List<Position> res = new ArrayList<>();
+        for (final List<Position> positions : loop.getAbstractedLhs().getVariablePositions().values()) {
+            for (final Position q : positions) {
+                if (loop.getLhs().getSubterm(q).isVariable()) {
+                    res.add(q);
+                }
             }
         }
-        return PTRS_Cpx_DecreasingLoopProcessor.proofFromDecreasingLoops(rule, loops);
+        return res;
     }
 
     /**
-     * Selects the non-decreasing loops of one branch that can be counted as separate copies, i.e., whose
-     * positions are independent.
-     *
-     * @param loops all loops found in one branch
-     * @return all non-decreasing loops if their positions are pairwise independent, otherwise only the first one
+     * @return true iff commute[i][j] holds for all i, j in set
      */
-    private static Set<DecreasingLoop> independentNonDecreasingLoops(final Set<DecreasingLoop> loops) {
-        final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
-        for (final DecreasingLoop loop : loops) {
-            if (loop.isNonDecreasing()) {
-                nonDecLoops.add(loop);
+    private static boolean pairwiseCommute(final List<Integer> set, final boolean[][] commute) {
+        for (final int i : set) {
+            for (final int j : set) {
+                if (!commute[i][j]) {
+                    return false;
+                }
             }
         }
-        final Set<Position> positions = new LinkedHashSet<>();
-        nonDecLoops.forEach(loop -> positions.add(loop.getPi()));
-        if (nonDecLoops.size() <= 1 || DecreasingLoopUtil.areIndependent(positions)) {
-            return nonDecLoops;
-        }
-        // overlapping copies must not be counted twice, a single loop is always safe
-        return Collections.singleton(nonDecLoops.iterator().next());
+        return true;
+    }
+
+    /**
+     * @return the types at the given indices
+     */
+    private static Set<TRSTerm> typesOf(final List<Integer> indices, final List<TRSTerm> types) {
+        final Set<TRSTerm> res = new LinkedHashSet<>();
+        indices.forEach(i -> res.add(types.get(i)));
+        return res;
     }
 
     /**
      * Searches all positions of rhs for decreasing loops of the rewrite sequence lhs ->+ rhs,
      * as in searchRecursiveCalls of CpxTrsDecreasingLoopProcessor.
      *
+     * TODO: {@link DecreasingLoopUtil#abstractLhs} fixes one abstraction per position, so there is at most
+     * one loop per position. Other abstractions could give loops of further types.
+     *
      * @param lhs the linear lhs of the rewrite sequence
      * @param rhs one term of the rhs, i.e., the whole rhs in the deterministic case or one branch otherwise
      * @param aborter checked once per position
-     * @return all decreasing loops found, including non-decreasing ones, in the order of their positions
+     * @return the loop at each position where one was found, including non-decreasing ones
      */
-    private static Set<DecreasingLoop> findDecreasingLoops(final TRSFunctionApplication lhs,
-                                                           final TRSFunctionApplication rhs,
-                                                           final Abortion aborter) {
-        final Set<DecreasingLoop> loops = new LinkedHashSet<>();
+    private static Map<Position, DecreasingLoop> findDecreasingLoops(final TRSFunctionApplication lhs,
+                                                                     final TRSFunctionApplication rhs,
+                                                                     final Abortion aborter) {
+        final Map<Position, DecreasingLoop> loops = new LinkedHashMap<>();
         for (final Pair<Position, TRSTerm> p : rhs.getPositionsWithSubTerms()) {
             aborter.checkAbortion();
-            DecreasingLoopUtil.findDecreasingLoop(lhs, rhs, p.x).ifPresent(loops::add);
+            DecreasingLoopUtil.findDecreasingLoop(lhs, rhs, p.x).ifPresent(loop -> loops.put(p.x, loop));
         }
         return loops;
     }
 
-    /**
-     * Turns the (decreasing, not non-decreasing) loops found for rule into a proof, as in
-     * CpxTrsDecreasingLoopProcessor: two compatible loops give an exponential lower bound,
-     * a single loop gives a linear one.
-     * @param rule the analyzed rewrite sequence, stored in the proof
-     * @param loops the decreasing loops found for rule
-     * @return the proof, or empty if loops is empty
-     */
-    private static Optional<PTRSDecreasingLoopProof> proofFromDecreasingLoops(final ProbabilisticRule rule,
-                                                                              final Set<DecreasingLoop> loops) {
-        if (loops.isEmpty()) {
-            return Optional.empty();
-        }
-        for (Pair<DecreasingLoop, DecreasingLoop> p : Collection_Util.getPairs(loops)) {
-            final Set<DecreasingLoop> pair = new LinkedHashSet<>();
-            pair.add(p.x);
-            pair.add(p.y);
-            if (DecreasingLoopUtil.areCompatible(pair)) {
-                return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.exponential(), rule, pair));
-            }
-        }
-        return Optional.of(new PTRSDecreasingLoopProof(ComplexityValue.linear(), rule, Collections.singleton(loops.iterator().next())));
-    }
 
 
 
@@ -460,18 +556,22 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
         private final ComplexityValue lowerBound;
         private final ProbabilisticRule rule;
         private final Set<DecreasingLoop> loops;
+        private final BigFraction expectedCopies;
 
         /**
          * @param lowerBound the lower bound that was shown
          * @param rule the (linearized) rewrite sequence in which the loops were found
          * @param loops the loops that give rise to the lower bound
+         * @param expectedCopies the expected number of copies of the loops created by one step
          */
         public PTRSDecreasingLoopProof(final ComplexityValue lowerBound,
                                        final ProbabilisticRule rule,
-                                       final  Set<DecreasingLoop> loops) {
+                                       final Set<DecreasingLoop> loops,
+                                       final BigFraction expectedCopies) {
             this.lowerBound = lowerBound;
             this.rule = rule;
             this.loops = loops;
+            this.expectedCopies = expectedCopies;
         }
 
         @Override
@@ -488,6 +588,9 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
                 sb.append(o.escape("The loop(s) were found in the following rewrite sequence:"))
                         .append(o.newline())
                         .append(this.rule.export(o))
+                        .append(o.newline())
+                        .append(o.escape("The expected number of copies of the loop(s) created by one step is "
+                                + this.expectedCopies + "."))
                         .append(o.newline());
             }
             return sb.toString();
@@ -511,9 +614,16 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     public static class Arguments {
 
         /**
-         * Maximal number of loops in a probabilistic rule for which all subsets are tried when selecting
-         * compatible loops. Above this, only the greedy selection is used.
+         * Maximal number of loop types (i.e., distinct abstracted lhss) in a rewrite sequence for which all sets
+         * of types are tried when selecting compatible loops. Above this, types are added greedily.
          */
-        public int maxLoopsForExhaustiveSearch = 10;
+        public int maxTypesForExhaustiveSearch = 10;
+
+        /**
+         * If set, decreasing loops may also be nested below a non-abstracted variable of another loop,
+         * instead of only lying at parallel positions. E.g., f(s(x), y) -> f(x, f(x, y)) then gets an
+         * exponential lower bound. This is not proven for loops of several types, so it is off by default.
+         */
+        public boolean nestedDecreasingLoops = false;
     }
 }
