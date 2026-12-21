@@ -13,6 +13,10 @@ import aprove.verification.oldframework.Utility.GenericStructures.*;
 import immutables.*;
 
 
+/**
+ * Helper methods to find decreasing loops and to check their compatibility. They are shared by the
+ * decreasing loop processors for TRSs and PTRSs.
+ */
 public final class DecreasingLoopUtil {
 
     // ================================================================================
@@ -55,7 +59,7 @@ public final class DecreasingLoopUtil {
 
 
     /**
-     * checks whether  lhs->+rhs is a decreasing loop w.r.t. the subterm of rhs aat position pi
+     * checks whether lhs ->+ rhs is a decreasing loop w.r.t. the subterm of rhs at position pi
      * @param lhs left-hand side
      * @param rhs right-hand side
      * @param pi position
@@ -80,6 +84,7 @@ public final class DecreasingLoopUtil {
      *
      * @param lhs a linear left-hand side
      * @param subterm the subterm r' of the right-hand side
+     * @return the abstracted left-hand side l', or lhs itself if nothing is abstracted
      */
     public static TRSTerm abstractLhs(final TRSFunctionApplication lhs, final TRSFunctionApplication subterm) {
         final Map<TRSVariable, Position> lhsVarPositions = new LinkedHashMap<>();

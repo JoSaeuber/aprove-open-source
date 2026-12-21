@@ -1,9 +1,9 @@
 package aprove.verification.probabilistic.Complexity.PTRSProblem.Processors;
 
 import aprove.cli.Certifier;
-import aprove.prooftree.Export.Utility.*;
 import aprove.runtime.Options;
 import aprove.verification.dpframework.BasicStructures.RewriteStrategy;
+import aprove.prooftree.Export.Utility.*;
 import aprove.prooftree.Proofs.*;
 import aprove.strategies.Abortions.*;
 import aprove.strategies.Annotations.*;
@@ -15,9 +15,7 @@ import aprove.verification.dpframework.BasicStructures.TRSFunctionApplication;
 import aprove.verification.dpframework.BasicStructures.TRSTerm;
 import aprove.verification.dpframework.Result;
 import aprove.verification.oldframework.BasicStructures.Substitution;
-import aprove.verification.oldframework.Utility.GenericStructures.HashMultiSet;
 import aprove.verification.oldframework.Utility.GenericStructures.Pair;
-import aprove.verification.probabilistic.BasicStructures.MultiDistribution;
 import aprove.verification.probabilistic.BasicStructures.ProbabilisticRule;
 import aprove.verification.probabilistic.Complexity.PTRSProblem.*;
 import aprove.verification.complexity.TruthValue.*;
@@ -57,9 +55,11 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
      * Outermost and parallel strategies are excluded: narrowing does not respect outermost
      * redex selection, and under parallel rewriting several redexes are contracted in one step,
      * so the expected number of steps of a found loop is no lower bound anymore.
+     * E.g., for f(s(x)) -> {1: g(f(x))} and g(y) -> {1: a}, every outermost derivation has at most
+     * two steps, but the rule is a decreasing loop.
      *
-     * In contrast to {@code CpxTrsDecreasingLoopProcessor}, no S-termination check is needed for
-     * innermost, since a PTRS has no relative rules. As there, proofs cannot be certified.
+     * For innermost, rewrite sequences whose lhs may contain a redex below the root are skipped
+     * during the analysis, see {@link PTRSNarrower#mayHaveRedexBelowRoot}. As there, proofs cannot be certified.
      */
     @Override
     protected boolean isCpxPTRSApplicable(PTRS_Cpx_Problem obl) {
@@ -73,10 +73,21 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     // Processing
     // ================================================================================
 
+
+    /**
+     * determines whether we can find an asymptotic lower bound of the expected runtime of a PTRS,
+     * responsible for narrowing and choosing the concrete loop candidates
+     * @param cpxPtrs PTRS to be analyzed
+     * @param aborter checked once per narrowing step
+     * @return unsuccessful if no lower bound can be found, otherwise linear, exponential, or infinite lower bound
+     * @throws AbortionException if the analysis is aborted, e.g., by a timeout
+     */
     @Override
-    protected Result processCpxPTRS(PTRS_Cpx_Problem cpxTrs, Abortion aborter) throws AbortionException {
-        PTRS_Cpx_DecreasingLoopProblem problem = PTRS_Cpx_DecreasingLoopProblem.initial(cpxTrs);
+    protected Result processCpxPTRS(PTRS_Cpx_Problem cpxPtrs, Abortion aborter) throws AbortionException {
+        PTRS_Cpx_DecreasingLoopProblem problem = PTRS_Cpx_DecreasingLoopProblem.initial(cpxPtrs);
         Optional<Result> res = processObligation(problem, aborter);
+        // narrow problem until result can be found or no further narrowing step possible
+        // TODO: stop only at a certain depth or when we've found the strictest lower bound possible (i.e. probably infinite)
         while(!res.isPresent()){
             aborter.checkAbortion();
             problem = problem.narrow(aborter);
@@ -88,11 +99,24 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
         return res.get();
     }
 
+    /**
+     * given concrete decreasing loop candidates, determines whether there is a lower bound, analyzes rule separately
+     * @param problem all decreasing loop candidates
+     * @param aborter checked once per rewrite sequence
+     * @return empty if no lower bound was found or the concrete lower bound
+     */
     private Optional<Result> processObligation(final PTRS_Cpx_DecreasingLoopProblem problem, final Abortion aborter) {
         final RenamingCentral renamingCentral = RenamingCentral.create(problem.getUsedNames());
         PTRSDecreasingLoopProof best = null;
 
+        final PTRS_Cpx_Problem ptrs = problem.getPtrs();
         for (ProbabilisticRule toAnalyze : problem.getTodo()) {
+            // for innermost, the first step of the sequence must be an innermost step on every instance of
+            // its lhs; such sequences stay in todo, since narrowing may instantiate the lhs so that it holds
+            if (ptrs.isInnermost() && PTRSNarrower.mayHaveRedexBelowRoot(toAnalyze.getLeft(), ptrs.getPR())) {
+                continue;
+            }
+            // linearize the lhs, so that every variable has a unique position in it
             ProbabilisticRule linearToAnalyze = PTRS_Cpx_DecreasingLoopProcessor.linearize(toAnalyze, renamingCentral);
             aborter.checkAbortion();
             Optional<PTRSDecreasingLoopProof> res = analyze(linearToAnalyze, aborter);
@@ -110,6 +134,16 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     }
 
 
+    /**
+     * determine the lower bound for a single probabilistic rules depending on the expected number of
+     * compatible decreasing loops,
+     * if the rule is deterministic fall back to algorithm for TRSs
+     * otherwise: for every term in the rhs: find all decreasing loops and weigh them by multiplicity and probability
+     * finally determines the maximum achievable expected number of compatible dec loops
+     * @param rule the rewrite sequence to analyze, its lhs has to be linear
+     * @param aborter passed on to the search for loops and for compatible selections
+     * @return the proof for the lower bound found, or empty if the loops give no bound
+     */
     private Optional<PTRSDecreasingLoopProof> analyze (final ProbabilisticRule rule, final Abortion  aborter) {
         // Deterministic case
         final TRSFunctionApplication lhs = rule.getLeft();
@@ -182,9 +216,15 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
 
     /**
      * A compatible set of loops together with the expected number of copies they create in one step.
+     *
+     * @param loops the selected loops
+     * @param expectedCopies the sum of the weights of loops
      */
     private record LoopSelection(List<WeightedLoop> loops, BigFraction expectedCopies) {
 
+        /**
+         * @return the selected loops without their branches and weights
+         */
         Set<DecreasingLoop> decreasingLoops() {
             final Set<DecreasingLoop> res = new LinkedHashSet<>();
             this.loops.forEach(c -> res.add(c.loop()));
@@ -193,18 +233,13 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     }
 
     /**
-     * Selects a compatible subset of the candidates with as many expected copies as possible.
-     * Only the thresholds matter: more than one expected copy gives an exponential bound, exactly one
-     * a linear bound. The search therefore stops as soon as more than one copy is reached.
-     *
-     * Compatibility is closed under subsets, so loops can be added one by one. First, a greedy pass adds
-     * the loops in order of decreasing weight whenever the selection stays compatible. If that does not
-     * exceed one copy and there are at most {@link Arguments#maxLoopsForExhaustiveSearch} candidates,
-     * all subsets are tried.
+     * Selects compatible loops such that the expected number of copies gives the best possible bound.
+     * First, loops are added greedily in order of decreasing weight. If a better bound is still possible
+     * and there are at most {@link Arguments#maxLoopsForExhaustiveSearch} candidates, all subsets are tried.
      *
      * @param candidates all loops found in the branches of the rule
-     * @param aborter checked once per examined set
-     * @return the best compatible selection found, possibly with less than one expected copy
+     * @param aborter checked once per examined candidate or subset
+     * @return the best selection found, possibly with less than one expected copy
      */
     private LoopSelection selectCompatibleLoops(final List<WeightedLoop> candidates, final Abortion aborter) {
         final List<WeightedLoop> sorted = new ArrayList<>(candidates);
@@ -226,8 +261,20 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             }
         }
         LoopSelection best = new LoopSelection(new ArrayList<>(greedy), greedyCopies);
+
+        // Only the class of the expected copies (< 1, = 1, > 1) decides the bound. Even the set of all
+        // candidates is an upper bound for every subset, so if it cannot reach a better class than the
+        // greedy selection, the exhaustive search cannot improve the bound. This also covers the case
+        // that greedy already took all candidates.
+        BigFraction totalCopies = BigFraction.ZERO;
+        for (final WeightedLoop candidate : sorted) {
+            totalCopies = totalCopies.add(candidate.weight());
+        }
+        if (PTRS_Cpx_DecreasingLoopProcessor.boundClass(totalCopies) <= PTRS_Cpx_DecreasingLoopProcessor.boundClass(greedyCopies)) {
+            return best;
+        }
         // the subsets are enumerated as bits of a long, so more than 62 candidates are never searched exhaustively
-        if (greedy.size() == sorted.size() || sorted.size() > Math.min(this.args.maxLoopsForExhaustiveSearch, 62)) {
+        if (sorted.size() > Math.min(this.args.maxLoopsForExhaustiveSearch, 62)) {
             return best;
         }
 
@@ -243,8 +290,10 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
                     copies = copies.add(sorted.get(i).weight());
                 }
             }
-            // checking compatibility is the expensive part, so only do it if the subset could improve
-            if (copies.compareTo(best.expectedCopies()) <= 0 || !PTRS_Cpx_DecreasingLoopProcessor.areCompatible(subset)) {
+            // checking compatibility is the expensive part, so only do it if the subset reaches a better
+            // class than the best selection so far; a larger value within the same class gives the same bound
+            if (PTRS_Cpx_DecreasingLoopProcessor.boundClass(copies) <= PTRS_Cpx_DecreasingLoopProcessor.boundClass(best.expectedCopies())
+                    || !PTRS_Cpx_DecreasingLoopProcessor.areCompatible(subset)) {
                 continue;
             }
             best = new LoopSelection(subset, copies);
@@ -256,12 +305,21 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     }
 
     /**
-     * Loops in the same branch must be compatible as in the deterministic case, including independent
-     * positions. Across branches, only the substitutions have to be compatible, since loops in
-     * different branches lie in different terms.
+     * @return -1 if the expected number of copies gives no bound (< 1), 0 for a linear bound (= 1),
+     *         and 1 for an exponential bound (> 1)
+     */
+    private static int boundClass(final BigFraction expectedCopies) {
+        return Integer.signum(expectedCopies.compareTo(BigFraction.ONE));
+    }
+
+
+    /**
+     * Checks whether the selected loops can be used together. Loops in the same branch must be compatible
+     * as in the deterministic case. Loops in different branches lie in different terms, so only their
+     * substitutions have to be compatible, not their positions.
      *
      * @param selection the loops to check
-     * @return true iff the selected loops can be pumped together
+     * @return true iff the selected loops are compatible
      */
     private static boolean areCompatible(final Collection<WeightedLoop> selection) {
         final Map<Pair<TRSTerm, BigFraction>, Set<DecreasingLoop>> loopsPerBranch = new LinkedHashMap<>();
@@ -283,7 +341,7 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
      * @param rule the analyzed rewrite sequence lhs -> {1:rhs}, stored in the proof
      * @param lhs the lhs of rule
      * @param rhs the only term in the rhs of rule
-     * @param aborter
+     * @param aborter checked once per position of rhs
      * @return the proof for the best lower bound found, if any
      */
     private static Optional<PTRSDecreasingLoopProof> analyzeDeterministic(final ProbabilisticRule rule,
@@ -300,13 +358,11 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     }
 
     /**
-     * Selects the non-decreasing loops of one branch that may be counted as separate copies.
-     * Only the positions have to be independent: a non-decreasing loop reproduces an instance of the
-     * lhs, and every instance of the lhs can again be rewritten with the same rewrite sequence, so no
-     * compatibility of the substitutions is needed.
+     * Selects the non-decreasing loops of one branch that can be counted as separate copies, i.e., whose
+     * positions are independent.
      *
      * @param loops all loops found in one branch
-     * @return all non-decreasing loops if their positions are independent, otherwise only the first one
+     * @return all non-decreasing loops if their positions are pairwise independent, otherwise only the first one
      */
     private static Set<DecreasingLoop> independentNonDecreasingLoops(final Set<DecreasingLoop> loops) {
         final Set<DecreasingLoop> nonDecLoops = new LinkedHashSet<>();
@@ -375,11 +431,11 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     // ================================================================================
 
     /**
-     * Makes the lhs of rule linear by renaming repeated variable occurrences apart, as in
-     * CpxTrsDecreasingLoopProcessor. The same substitution is applied to the rhs.
+     * Makes the lhs of rule linear by replacing every variable that occurs more than once in it by a
+     * fresh constant, as in CpxTrsDecreasingLoopProcessor. The same substitution is applied to the rhs.
      *
      * @param rule the rewrite sequence to linearize
-     * @param renamingCentral provides the fresh variables
+     * @param renamingCentral provides the fresh constants
      * @return rule itself if its lhs is already linear, otherwise the linearized rule
      */
     private static ProbabilisticRule linearize(final ProbabilisticRule rule, final RenamingCentral renamingCentral) {
@@ -388,7 +444,7 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             return rule;
         }
         final Substitution sigma = DecreasingLoopUtil.linearizingSubstitution(lhs, renamingCentral);
-        return PTRSRuleUtil.applySubstitution(rule, sigma);
+        return PTRSNarrower.applySubstitution(rule, sigma);
     }
 
 
@@ -396,12 +452,20 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     // Proof
     // ================================================================================
 
+    /**
+     * Proof for a lower bound that results from decreasing loops.
+     */
     public static class PTRSDecreasingLoopProof extends Proof.DefaultProof {
 
         private final ComplexityValue lowerBound;
         private final ProbabilisticRule rule;
         private final Set<DecreasingLoop> loops;
 
+        /**
+         * @param lowerBound the lower bound that was shown
+         * @param rule the (linearized) rewrite sequence in which the loops were found
+         * @param loops the loops that give rise to the lower bound
+         */
         public PTRSDecreasingLoopProof(final ComplexityValue lowerBound,
                                        final ProbabilisticRule rule,
                                        final  Set<DecreasingLoop> loops) {
@@ -429,6 +493,9 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
             return sb.toString();
         }
 
+        /**
+         * @return the lower bound shown by this proof
+         */
         public ComplexityValue getLowerBound() {
             return lowerBound;
         }
@@ -438,21 +505,14 @@ public class PTRS_Cpx_DecreasingLoopProcessor extends PTRS_Cpx_Processor{
     // Arguments
     // ================================================================================
 
+    /**
+     * Arguments of the processor that can be set in the strategy.
+     */
     public static class Arguments {
 
         /**
-         * Maximal depth of the narrowing tree (the paper uses 20).
-         */
-        public int maxDepth = 20;
-
-        /**
-         * Maximal number of terms in the narrowing tree (the paper uses 100).
-         */
-        public int maxTerms = 100;
-
-        /**
          * Maximal number of loops in a probabilistic rule for which all subsets are tried when selecting
-         * compatible loops. Above this, only the greedy selection is used (2^n subsets).
+         * compatible loops. Above this, only the greedy selection is used.
          */
         public int maxLoopsForExhaustiveSearch = 10;
     }

@@ -8,6 +8,7 @@ import aprove.strategies.Abortions.Abortion;
 import aprove.verification.complexity.LowerBounds.Util.InnerMostPositionComparator;
 import aprove.verification.complexity.LowerBounds.Util.Renaming.RenamingCentral;
 import aprove.verification.dpframework.BasicStructures.*;
+import aprove.verification.oldframework.BasicStructures.Substitution;
 import aprove.verification.oldframework.Utility.GenericStructures.HashMultiSet;
 import aprove.verification.oldframework.Utility.GenericStructures.Pair;
 import aprove.verification.probabilistic.BasicStructures.MultiDistribution;
@@ -15,24 +16,7 @@ import aprove.verification.probabilistic.BasicStructures.ProbabilisticRule;
 import immutables.ImmutableCreator;
 
 /**
- * Narrowing for probabilistic rules. This is the probabilistic counterpart of
- * {@link aprove.verification.complexity.LowerBounds.SimpleNarrower}.
- *
- * A rewrite sequence is represented by a probabilistic rule l -> {p_1:r_1, ..., p_k:r_k}.
- * Narrowing extends one branch r_i and keeps the whole distribution: for a non-variable
- * position pi of r_i, a rule l' -> {q_1:s_1, ..., q_m:s_m} that is variable-disjoint from the
- * sequence and sigma = mgu(r_i|_pi, l'), the narrowed sequence is
- *
- * <pre>
- * l.sigma -> { p_j : r_j.sigma                                     (j != i),
- *              p_i*q_1 : r_i[s_1]_pi.sigma, ..., p_i*q_m : r_i[s_m]_pi.sigma }
- * </pre>
- *
- * If r_i occurs several times in the multi-distribution, only one copy is narrowed and the
- * other copies are kept like any other branch.
- *
- * For innermost rewriting, the same approximation as in SimpleNarrower is used: positions are
- * visited innermost first, and a position above an already narrowed position is skipped.
+ * Narrowing for probabilistic rules.
  */
 public final class PTRSNarrower {
 
@@ -114,7 +98,7 @@ public final class PTRSNarrower {
     }
 
     /**
-     * Performs a single narrowing step as described in the class comment.
+     * Performs a single narrowing step
      *
      * @param sequence the rewrite sequence l -> {p_1:r_1, ..., p_k:r_k}
      * @param branch the pair (r_i, p_i) that is extended, one of its copies is replaced
@@ -149,6 +133,43 @@ public final class PTRSNarrower {
     }
 
     /**
+     * Checks whether an instance of lhs may contain a redex strictly below the root that does not lie
+     * inside the instantiated variables, i.e., whether a proper non-variable subterm of lhs unifies with
+     * the (renamed) lhs of a rule.
+     *
+     * If this is not the case, all redexes of an instance l.delta below the root lie in some delta(x).
+     * Innermost rewriting evaluates them first, and as l is linear, the result is again an instance of l
+     * whose arguments are normal forms, so the root step is an innermost step. Otherwise, the root step
+     * may never be allowed, e.g., for f(h(x)) with a rule h(x) -> a.
+     *
+     * @param lhs the lhs of a rewrite sequence
+     * @param rules the rules of the PTRS
+     * @return true iff some proper non-variable subterm of lhs unifies with the lhs of a rule
+     */
+    public static boolean mayHaveRedexBelowRoot(final TRSFunctionApplication lhs, final Set<ProbabilisticRule> rules) {
+        final RenamingCentral renamingCentral = RenamingCentral.create(lhs.getVariables());
+        final List<TRSFunctionApplication> renamedLhss = new ArrayList<>(rules.size());
+        for (final ProbabilisticRule rule : rules) {
+            renamedLhss.add(PTRSNarrower.renameApart(rule, renamingCentral).getLeft());
+        }
+        for (final Position pi : lhs.getPositions()) {
+            if (pi.isEmptyPosition()) {
+                continue;
+            }
+            final TRSTerm subterm = lhs.getSubterm(pi);
+            if (subterm.isVariable()) {
+                continue;
+            }
+            for (final TRSFunctionApplication ruleLhs : renamedLhss) {
+                if (subterm.getMGU(ruleLhs) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Renames all variables of rule to fresh ones.
      *
      * @param rule the rule to rename
@@ -161,6 +182,24 @@ public final class PTRSNarrower {
         for (final TRSVariable v : rule.getVariables()) {
             renaming.put(v, renamingCentral.renameVariable(v));
         }
-        return PTRSRuleUtil.applySubstitution(rule, TRSSubstitution.create(ImmutableCreator.create(renaming)));
+        return PTRSNarrower.applySubstitution(rule, TRSSubstitution.create(ImmutableCreator.create(renaming)));
+    }
+
+    /**
+     * Applies sigma to the lhs and to every term of the rhs of rule.
+     * Probabilities and multiplicities are kept. Terms that become equal under sigma and have
+     * the same probability are merged in the multiset.
+     *
+     * @param rule the rule l -> {p_1:r_1, ..., p_k:r_k}
+     * @param sigma the substitution to apply
+     * @return the rule l.sigma -> {p_1:r_1.sigma, ..., p_k:r_k.sigma}
+     */
+    public static ProbabilisticRule applySubstitution(final ProbabilisticRule rule, final Substitution sigma) {
+        final TRSFunctionApplication lhs = rule.getLeft().applySubstitution(sigma);
+        final HashMultiSet<Pair<TRSTerm, BigFraction>> rhs = new HashMultiSet<>();
+        for (final Map.Entry<Pair<TRSTerm, BigFraction>, Integer> e : rule.getRight().getProbabilityMapping().entrySet()) {
+            rhs.add(new Pair<>(e.getKey().getKey().applySubstitution(sigma), e.getKey().getValue()), e.getValue());
+        }
+        return ProbabilisticRule.create(lhs, new MultiDistribution<>(rhs));
     }
 }
